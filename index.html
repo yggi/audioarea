@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Event-Aufbau 3D</title>
+<style>
+/*
+VOICE: plain, practical planning tool
+IDEA: a stage plot you can walk around
+PICTURE: the full-screen 3D scene itself
+COLOUR and TYPE: dark grey floor, white rods, colourful LEDs; Inter
+LAYOUT: canvas fills the screen, small control panel top left
+*/
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#1b1d22;font:15px/1.4 Inter,system-ui,sans-serif;color:#eee}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+.panel{position:fixed;top:12px;left:12px;background:rgba(20,22,27,.85);padding:12px 14px;border-radius:10px;max-width:280px}
+.panel h1{font-size:17px;margin:0 0 8px}
+.panel p{margin:8px 0 0;font-size:13px;color:#aab}
+.row{display:flex;flex-wrap:wrap;gap:6px}
+button{font:inherit;font-size:14px;min-height:40px;padding:6px 12px;border-radius:8px;border:1px solid #556;background:#2a2d35;color:#eee;cursor:pointer}
+button[aria-pressed=true]{background:#3c6df0;border-color:#3c6df0}
+button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#load{position:fixed;inset:0;display:grid;place-items:center;color:#aab}
+</style>
+</head>
+<body>
+<div id="load">Lade 3D-Modell …</div>
+<canvas id="c"></canvas>
+<div class="panel">
+  <h1>Event-Aufbau</h1>
+  <div class="row">
+    <button id="bMolton" aria-pressed="false">Molton</button>
+    <button id="bLed" aria-pressed="true">LEDs</button>
+    <button id="bNight" aria-pressed="false">Nacht</button>
+  </div>
+  <p>Ziehen = drehen, Scrollen = zoomen, Rechtsklick = verschieben. Maße ungefähr.</p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+// units: meters, y = up, +z = towards audience
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({canvas, antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 200);
+camera.position.set(0, 6.5, 12);
+const controls = new THREE.OrbitControls(camera, canvas);
+controls.target.set(0, 1, 0.5);
+controls.maxPolarAngle = Math.PI * 0.49;
+controls.enableDamping = true;
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444450, 0.9);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(5, 10, 6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, {left: -10, right: 10, top: 10, bottom: -10});
+scene.add(sun);
+
+const mat = c => new THREE.MeshStandardMaterial({color: c, roughness: 0.7});
+const M = {
+  floor: mat(0x5a5d63), rod: new THREE.MeshStandardMaterial({color: 0xdddddd, metalness: 0.6, roughness: 0.3}),
+  table: mat(0xe8e4dc), leg: mat(0x888888), lack: mat(0x222222), speaker: mat(0x1a1a1a),
+  ca: mat(0xd04fd0), gear: mat(0x333a44), box: mat(0x3b6fd8), strip: mat(0x2f7d3a),
+  sofa: mat(0x6b4b8a), bag: mat(0xd88a2f), wood: mat(0xa07850), chair: mat(0x444444),
+  molton: new THREE.MeshStandardMaterial({color: 0x111111, roughness: 1, side: THREE.DoubleSide}),
+  screen: new THREE.MeshBasicMaterial({color: 0x7fb4ff}), keys: mat(0xf4f4f4)
+};
+
+function box(w, h, d, m, x, y, z, parent = scene) {
+  const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m);
+  o.position.set(x, y, z); o.castShadow = o.receiveShadow = true;
+  parent.add(o); return o;
+}
+// cylinder between two points
+function rod(a, b, r, m, parent = scene) {
+  const dir = new THREE.Vector3().subVectors(b, a), len = dir.length();
+  const o = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, 8), m);
+  o.position.copy(a).addScaledVector(dir, 0.5);
+  o.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  o.castShadow = true; parent.add(o); return o;
+}
+function cable(points, color) {
+  const curve = new THREE.CatmullRomCurve3(points.map(p => new THREE.Vector3(...p)));
+  const o = new THREE.Mesh(new THREE.TubeGeometry(curve, 24, 0.006, 5), new THREE.MeshStandardMaterial({color}));
+  scene.add(o);
+}
+
+// floor
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), M.floor);
+floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; scene.add(floor);
+
+// ---------- pavilions (frame only) ----------
+const EAVE = 2.4, PEAK = 3.1, HALF = 1.5;
+const ledSegments = [];   // [a, b] pairs for LED strips
+const moltonGroup = new THREE.Group(); scene.add(moltonGroup);
+
+function pavilion(cx, outerSign) {
+  const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([sx, sz]) => new THREE.Vector3(cx + sx * HALF, 0, sz * HALF));
+  const top = c.map(p => new THREE.Vector3(p.x, EAVE, p.z));
+  const peak = new THREE.Vector3(cx, PEAK, 0);
+  for (let i = 0; i < 4; i++) {
+    rod(c[i], top[i], 0.025, M.rod);
+    rod(top[i], top[(i + 1) % 4], 0.02, M.rod);
+    rod(top[i], peak, 0.02, M.rod);
+    ledSegments.push([top[i].clone().setY(EAVE - 0.03), top[(i + 1) % 4].clone().setY(EAVE - 0.03)]);
+    ledSegments.push([top[i].clone().setY(EAVE + 0.03), peak.clone().setY(PEAK + 0.02)]);
+  }
+  // molton: back wall and outer side wall
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(3, EAVE), M.molton);
+  back.position.set(cx, EAVE / 2, -HALF); moltonGroup.add(back);
+  const side = new THREE.Mesh(new THREE.PlaneGeometry(3, EAVE), M.molton);
+  side.rotation.y = Math.PI / 2; side.position.set(cx + outerSign * HALF, EAVE / 2, 0); moltonGroup.add(side);
+}
+pavilion(-3.3, -1);
+pavilion(3.3, 1);
+
+// ---------- tables ----------
+function table(x, z, w = 1.6, d = 0.8, h = 0.75) {
+  box(w, 0.03, d, M.table, x, h, z);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1])
+    box(0.04, h, 0.04, M.leg, x + sx * (w / 2 - 0.05), h / 2, z + sz * (d / 2 - 0.05));
+}
+const TH = 0.765; // table top surface
+
+function station(cx, innerSign) {
+  // two tables side by side, slightly offset
+  table(cx, -0.45);
+  table(cx, 0.35);
+  // IKEA Lack straddling the seam, flush with the table ends at the centre aisle
+  const lx = cx + innerSign * (0.8 - 0.275), lz = -0.05;
+  box(0.55, 0.05, 0.55, M.lack, lx, TH + 0.425, lz);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1])
+    box(0.05, 0.4, 0.05, M.lack, lx + sx * 0.25, TH + 0.2, lz + sz * 0.25);
+  for (const s of [-1, 1]) {
+    const sp = box(0.13, 0.21, 0.15, M.ca, lx + s * 0.15, TH + 0.555, lz);
+    sp.rotation.y = -s * 0.25;
+  }
+  // power strips along the middle seam
+  box(0.4, 0.04, 0.06, M.strip, cx - 0.3, TH + 0.02, -0.05);
+  box(0.4, 0.04, 0.06, M.strip, cx + 0.3, TH + 0.02, -0.05);
+  cable([[cx + 0.5, TH + 0.02, -0.05], [cx + 0.9, TH, 0], [cx + 0.95, 0.3, 0.1], [cx + 1.2, 0.01, 0.4]], 0x2f7d3a);
+  // 4 player spots: headphone amp + DI box each
+  [[-0.5, -0.2], [0.3, -0.25], [-0.4, 0.55], [0.4, 0.6]].forEach(([dx, dz]) => {
+    const x = cx + dx, z = dz;
+    box(0.12, 0.05, 0.1, M.box, x, TH + 0.025, z);
+    box(0.1, 0.05, 0.12, M.box, x + 0.15, TH + 0.025, z - 0.05);
+    cable([[x + 0.15, TH + 0.03, z - 0.1], [x + 0.1, TH + 0.01, -0.08], [cx + innerSign * 0.3, TH + 0.01, -0.1], [lx, TH + 0.01, lz]], 0x3b6fd8);
+  });
+}
+station(-3.3, 1);
+station(3.3, -1);
+
+// some gear on the tables
+box(0.45, 0.06, 0.3, M.gear, -3.6, TH + 0.03, 0.4);            // groovebox
+box(0.3, 0.05, 0.3, M.gear, -2.9, TH + 0.025, 0.45);
+box(0.35, 0.02, 0.25, M.gear, 3.6, TH + 0.01, 0.4);             // laptop base
+const lid = box(0.35, 0.24, 0.01, M.screen, 3.6, TH + 0.12, 0.28); lid.rotation.x = -0.25;
+box(0.4, 0.06, 0.25, M.gear, 3.0, TH + 0.03, 0.45);
+
+// chairs in front of right station
+function chair(x, z, ry = 0) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = ry; scene.add(g);
+  box(0.42, 0.04, 0.42, M.chair, 0, 0.45, 0, g);
+  box(0.42, 0.42, 0.03, M.chair, 0, 0.68, 0.2, g);
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.03, 0.45, 0.03, M.chair, sx * 0.18, 0.225, sz * 0.18, g);
+}
+chair(3.0, 1.2); chair(3.7, 1.25);
+
+// ---------- PA between pavilions ----------
+function topSpeaker(x, z) {
+  const tp = new THREE.Vector3(x, 1.5, z);
+  for (let i = 0; i < 3; i++) {
+    const a = i * 2 * Math.PI / 3;
+    rod(new THREE.Vector3(x + Math.cos(a) * 0.5, 0, z + Math.sin(a) * 0.5), new THREE.Vector3(x, 0.6, z), 0.015, M.leg);
+  }
+  rod(new THREE.Vector3(x, 0.6, z), tp, 0.02, M.leg);
+  const s = box(0.42, 0.7, 0.4, M.speaker, x, 1.5 + 0.35, z);
+  s.rotation.y = -x * 0.15;
+  const cone = new THREE.Mesh(new THREE.CircleGeometry(0.16, 24), M.gear);
+  cone.position.set(0, -0.08, 0.201); s.add(cone);
+}
+topSpeaker(-1.2, -0.3);
+topSpeaker(1.2, -0.3);
+
+// shelf with sub at the bottom
+const SX = 0, SZ = -1.1, SW = 1.4, SD = 0.6;
+for (const sx of [-1, 1]) for (const sz of [-1, 1]) box(0.03, 1.9, 0.03, M.leg, SX + sx * SW / 2, 0.95, SZ + sz * SD / 2);
+[0.7, 1.15, 1.6, 1.9].forEach(y => box(SW, 0.02, SD, M.wood, SX, y, SZ));
+const sub = box(1.25, 0.62, 0.55, M.speaker, SX, 0.32, SZ);
+for (const s of [-1, 1]) {
+  const c = new THREE.Mesh(new THREE.CircleGeometry(0.24, 28), M.gear);
+  c.position.set(s * 0.3, 0, 0.276); sub.add(c);
+}
+box(0.5, 0.15, 0.3, M.gear, SX + 0.2, 1.9 + 0.085, SZ);          // mixer/rack on top
+box(0.9, 0.06, 0.25, M.keys, SX + 0.15, 1.6 + 0.04, SZ);          // keyboard
+box(0.25, 0.08, 0.25, M.gear, SX - 0.45, 1.6 + 0.05, SZ);
+box(0.3, 0.1, 0.2, M.gear, SX - 0.35, 1.15 + 0.06, SZ);
+box(0.3, 0.08, 0.3, M.gear, SX + 0.3, 1.15 + 0.05, SZ);
+box(0.4, 0.06, 0.35, M.gear, SX + 0.1, 0.7 + 0.04, SZ);
+
+// ---------- lounge ----------
+const sofa = new THREE.Group(); sofa.position.set(-0.9, 0, 1.6); sofa.rotation.y = 0.35; scene.add(sofa);
+box(1.6, 0.4, 0.85, M.sofa, 0, 0.2, 0, sofa);
+box(1.6, 0.45, 0.2, M.sofa, 0, 0.6, -0.33, sofa);
+box(0.2, 0.25, 0.85, M.sofa, -0.7, 0.5, 0, sofa);
+box(0.2, 0.25, 0.85, M.sofa, 0.7, 0.5, 0, sofa);
+const bag = new THREE.Mesh(new THREE.SphereGeometry(0.55, 24, 16), M.bag);
+bag.scale.set(1.3, 0.6, 1); bag.position.set(1.0, 0.33, 1.8); bag.castShadow = true; scene.add(bag);
+
+// ---------- guitar corner (front left) ----------
+table(-4.2, 3.0, 0.6, 0.6, 0.72);
+box(0.33, 0.02, 0.23, M.gear, -4.2, 0.74, 3.05);
+const lid2 = box(0.33, 0.22, 0.01, M.screen, -4.2, 0.85, 2.94); lid2.rotation.x = -0.25;
+function guitar(x, z, ry) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = ry; scene.add(g);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.2, 0.08, 20), M.wood);
+  body.rotation.x = Math.PI / 2; body.position.y = 0.35; g.add(body);
+  box(0.05, 0.6, 0.03, M.gear, 0, 0.8, 0, g);
+  rod(new THREE.Vector3(-0.15, 0, 0.15), new THREE.Vector3(0, 0.5, -0.05), 0.01, M.leg, g);
+  rod(new THREE.Vector3(0.15, 0, 0.15), new THREE.Vector3(0, 0.5, -0.05), 0.01, M.leg, g);
+}
+guitar(-5.0, 2.7, 0.4); guitar(-4.7, 2.3, 0.2);
+box(0.3, 0.3, 0.2, M.speaker, -3.6, 0.15, 2.5);                    // small amp
+
+// ---------- geodesic dome (front right) ----------
+const DR = 1.6, dome = new THREE.Group(); dome.position.set(4.3, 0, 3.4); scene.add(dome);
+const ico = new THREE.IcosahedronGeometry(DR, 1);
+const pos = ico.attributes.position, verts = new Map(), edges = new Set();
+const key = v => v.toArray().map(n => n.toFixed(3)).join(',');
+for (let i = 0; i < pos.count; i += 3) {
+  const tri = [0, 1, 2].map(k => new THREE.Vector3().fromBufferAttribute(pos, i + k));
+  tri.forEach(v => verts.set(key(v), v));
+  for (let k = 0; k < 3; k++) {
+    const a = tri[k], b = tri[(k + 1) % 3];
+    const ka = key(a), kb = key(b);
+    edges.add(ka < kb ? ka + '|' + kb : kb + '|' + ka);
+  }
+}
+const minY = -0.25 * DR;
+const lift = v => new THREE.Vector3(v.x, Math.max(v.y - minY, 0), v.z);
+const domeMat = new THREE.MeshStandardMaterial({color: 0xc9b48a, roughness: 0.8});
+edges.forEach(e => {
+  const [a, b] = e.split('|').map(k => verts.get(k));
+  if (a.y >= minY - 0.01 && b.y >= minY - 0.01) rod(lift(a), lift(b), 0.02, domeMat, dome);
+});
+const flowerColors = [0xff5fa2, 0xffd23f, 0xff8c42, 0xffffff];
+let fi = 0;
+verts.forEach(v => {
+  if (v.y < minY + 0.1) return;
+  const f = new THREE.Mesh(new THREE.SphereGeometry(0.07, 10, 8), mat(flowerColors[fi++ % 4]));
+  f.position.copy(lift(v)); dome.add(f);
+});
+
+// ---------- WS2812 strips ----------
+const PITCH = 1 / 30; // 30 LEDs per meter
+const ledPos = [];
+ledSegments.forEach(([a, b]) => {
+  const n = Math.max(2, Math.round(a.distanceTo(b) / PITCH));
+  for (let i = 0; i <= n; i++) ledPos.push(new THREE.Vector3().lerpVectors(a, b, i / n));
+});
+const leds = new THREE.InstancedMesh(new THREE.SphereGeometry(0.014, 6, 4), new THREE.MeshBasicMaterial({color: 0xffffff}), ledPos.length);
+const dummy = new THREE.Object3D(), col = new THREE.Color();
+ledPos.forEach((p, i) => { dummy.position.copy(p); dummy.updateMatrix(); leds.setMatrixAt(i, dummy.matrix); leds.setColorAt(i, col.setHSL(0, 1, 0.5)); });
+scene.add(leds);
+// coloured glow per pavilion
+const glows = [-3.3, 3.3].map(x => { const l = new THREE.PointLight(0xff00ff, 0, 7, 2); l.position.set(x, 2.3, 0); scene.add(l); return l; });
+
+// ---------- UI ----------
+const state = {molton: false, led: true, night: false};
+moltonGroup.visible = false;
+function bind(id, k, fn) {
+  const b = document.getElementById(id);
+  b.addEventListener('click', () => { state[k] = !state[k]; b.setAttribute('aria-pressed', state[k]); fn(); });
+}
+function applyLight() {
+  hemi.intensity = state.night ? 0.12 : 0.9;
+  sun.intensity = state.night ? 0.05 : 0.8;
+  scene.background = new THREE.Color(state.night ? 0x07080c : 0x2a2d33);
+}
+bind('bMolton', 'molton', () => moltonGroup.visible = state.molton);
+bind('bLed', 'led', () => leds.visible = state.led);
+bind('bNight', 'night', applyLight);
+applyLight();
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function loop(t) {
+  const s = reduced ? 0 : t * 0.0002;
+  if (state.led) {
+    for (let i = 0; i < ledPos.length; i++) leds.setColorAt(i, col.setHSL((i / 120 + s) % 1, 1, 0.55));
+    leds.instanceColor.needsUpdate = true;
+  }
+  glows.forEach((l, i) => {
+    l.intensity = state.led ? (state.night ? 1.6 : 0.4) : 0;
+    l.color.setHSL((s + i * 0.5) % 1, 1, 0.5);
+  });
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+document.getElementById('load').remove();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
